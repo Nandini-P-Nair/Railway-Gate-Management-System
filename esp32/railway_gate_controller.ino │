@@ -1,0 +1,330 @@
+
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <time.h>
+
+// Wi-Fi configuration
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// AWS API Gateway endpoint
+const char* apiUrl =
+    "YOUR_AWS_API_GATEWAY_ENDPOINT";
+
+// Pin definitions
+#define PIEZO_PIN 34
+#define IR_PIN 35
+#define BUZZER_PIN 26
+#define SERVO_PIN 25
+
+// Thresholds and settings
+#define VIB_THRESHOLD 200
+#define SPIKE_THRESHOLD 50
+#define MIN_SPIKE_COUNT 3
+
+#define BUZZ_DURATION 10000
+#define BUZZ_FREQ 2000
+
+#define SERVO_OPEN_ANGLE 0
+#define SERVO_CLOSE_ANGLE 90
+
+Servo gateServo;
+
+// System states
+enum SystemState {
+    WAITING_FOR_TRAIN,
+    BUZZER_ACTIVE,
+    GATE_CLOSED,
+    WAITING_FOR_NO_TRAIN
+};
+
+SystemState currentState = WAITING_FOR_TRAIN;
+
+unsigned long buzzStartTime = 0;
+int lastSensorValue = 0;
+int spikeCount = 0;
+
+// NTP time configuration (IST)
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 19800;
+const int daylightOffset_sec = 0;
+
+// Initialize Wi-Fi
+void initWiFi() {
+    WiFi.begin(ssid, password);
+
+    Serial.print("Connecting to Wi-Fi");
+
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500);
+        Serial.print(".");
+    }
+
+    Serial.println("\nConnected to Wi-Fi");
+}
+
+// Synchronize time using NTP
+void initTime() {
+    configTime(
+        gmtOffset_sec,
+        daylightOffset_sec,
+        ntpServer
+    );
+
+    Serial.print("Waiting for NTP time");
+
+    time_t nowSecs = time(nullptr);
+
+    while (nowSecs < 100000) {
+        delay(500);
+        Serial.print(".");
+        nowSecs = time(nullptr);
+    }
+
+    Serial.println("\nTime synchronized");
+}
+
+// Generate timestamp
+String getTimestamp() {
+    time_t nowSecs = time(nullptr);
+
+    struct tm timeinfo;
+    localtime_r(&nowSecs, &timeinfo);
+
+    char buffer[25];
+
+    strftime(
+        buffer,
+        sizeof(buffer),
+        "%Y-%m-%dT%H:%M:%S",
+        &timeinfo
+    );
+
+    return String(buffer);
+}
+
+// Send event data to AWS backend through HTTP API
+void sendEvent(
+    String train_id,
+    String action,
+    String timestamp
+) {
+    Serial.print("Sending event: ");
+    Serial.println(action);
+
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("Wi-Fi disconnected. Event not sent.");
+        return;
+    }
+
+    HTTPClient http;
+
+    http.begin(apiUrl);
+    http.addHeader(
+        "Content-Type",
+        "application/json"
+    );
+
+    String payload = "{";
+    payload += "\"train_id\":\"" + train_id + "\",";
+    payload += "\"action\":\"" + action + "\"";
+
+    if (action == "arrival") {
+        payload += ",\"arrival_time\":\"" + timestamp + "\"";
+    }
+
+    if (action == "gate_close") {
+        payload += ",\"gate_close_time\":\"" + timestamp + "\"";
+    }
+
+    if (action == "gate_open") {
+        payload += ",\"gate_open_time\":\"" + timestamp + "\"";
+    }
+
+    payload += "}";
+
+    int httpCode = http.POST(payload);
+
+    if (httpCode > 0) {
+        String response = http.getString();
+
+        Serial.print("HTTP Response: ");
+        Serial.println(response);
+    } else {
+        Serial.print("HTTP Error: ");
+        Serial.println(httpCode);
+    }
+
+    http.end();
+}
+
+// Setup
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+
+    initWiFi();
+    initTime();
+
+    pinMode(PIEZO_PIN, INPUT);
+    pinMode(IR_PIN, INPUT);
+    pinMode(BUZZER_PIN, OUTPUT);
+
+    digitalWrite(BUZZER_PIN, LOW);
+
+    gateServo.attach(SERVO_PIN, 500, 2400);
+
+    gateServo.write(SERVO_OPEN_ANGLE);
+    delay(1000);
+
+    lastSensorValue = analogRead(PIEZO_PIN);
+
+    Serial.println(
+        "Railway Gate System Initialized. Gate OPEN."
+    );
+}
+
+// Main control loop
+void loop() {
+
+    int sensorValue = analogRead(PIEZO_PIN);
+
+    int delta = abs(sensorValue - lastSensorValue);
+
+    lastSensorValue = sensorValue;
+
+    switch (currentState) {
+
+        // State 1: Wait for train vibration
+        case WAITING_FOR_TRAIN:
+
+            if (delta > SPIKE_THRESHOLD) {
+                spikeCount++;
+            } else if (spikeCount > 0) {
+                spikeCount--;
+            }
+
+            if (
+                spikeCount >= MIN_SPIKE_COUNT &&
+                sensorValue > VIB_THRESHOLD
+            ) {
+                currentState = BUZZER_ACTIVE;
+
+                buzzStartTime = millis();
+                spikeCount = 0;
+
+                Serial.println(
+                    "Train vibration detected! Alarm ON."
+                );
+
+                String timestamp = getTimestamp();
+
+                sendEvent(
+                    "Train_001",
+                    "arrival",
+                    timestamp
+                );
+            }
+
+            break;
+
+        // State 2: Activate warning buzzer
+        case BUZZER_ACTIVE: {
+
+            unsigned long elapsed =
+                millis() - buzzStartTime;
+
+            if (elapsed >= BUZZ_DURATION) {
+
+                noTone(BUZZER_PIN);
+                digitalWrite(BUZZER_PIN, LOW);
+
+                Serial.println(
+                    "Alarm OFF. Closing gate..."
+                );
+
+                gateServo.write(SERVO_CLOSE_ANGLE);
+                delay(1500);
+
+                currentState = GATE_CLOSED;
+
+                String timestamp = getTimestamp();
+
+                sendEvent(
+                    "Train_001",
+                    "gate_close",
+                    timestamp
+                );
+
+            } else {
+
+                static bool highTone = true;
+                static unsigned long lastToneSwitch = 0;
+
+                if (millis() - lastToneSwitch > 200) {
+
+                    tone(
+                        BUZZER_PIN,
+                        highTone
+                            ? BUZZ_FREQ + 500
+                            : BUZZ_FREQ
+                    );
+
+                    highTone = !highTone;
+                    lastToneSwitch = millis();
+                }
+            }
+
+            break;
+        }
+
+        // State 3: Wait for train to pass
+        case GATE_CLOSED: {
+
+            int irState = digitalRead(IR_PIN);
+
+            if (irState == LOW) {
+
+                Serial.println(
+                    "Train detected by IR sensor."
+                );
+
+                currentState = WAITING_FOR_NO_TRAIN;
+            }
+
+            break;
+        }
+
+        // State 4: Open gate after train clearance
+        case WAITING_FOR_NO_TRAIN: {
+
+            int irState = digitalRead(IR_PIN);
+
+            if (irState == HIGH) {
+
+                Serial.println(
+                    "Train cleared. Opening gate..."
+                );
+
+                gateServo.write(SERVO_OPEN_ANGLE);
+                delay(1500);
+
+                String timestamp = getTimestamp();
+
+                sendEvent(
+                    "Train_001",
+                    "gate_open",
+                    timestamp
+                );
+
+                currentState = WAITING_FOR_TRAIN;
+            }
+
+            break;
+        }
+    }
+
+    delay(20);
+}
