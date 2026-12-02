@@ -10,8 +10,7 @@ const char* ssid = "YOUR_WIFI_SSID";
 const char* password = "YOUR_WIFI_PASSWORD";
 
 // AWS API Gateway endpoint
-const char* apiUrl =
-    "YOUR_AWS_API_GATEWAY_ENDPOINT";
+const char* apiUrl = "YOUR_API_GATEWAY_ENDPOINT";
 
 // Pin definitions
 #define PIEZO_PIN 34
@@ -46,7 +45,7 @@ unsigned long buzzStartTime = 0;
 int lastSensorValue = 0;
 int spikeCount = 0;
 
-// NTP time configuration (IST)
+// NTP configuration (IST)
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = 19800;
 const int daylightOffset_sec = 0;
@@ -65,7 +64,7 @@ void initWiFi() {
     Serial.println("\nConnected to Wi-Fi");
 }
 
-// Synchronize time using NTP
+// Initialize NTP time
 void initTime() {
     configTime(
         gmtOffset_sec,
@@ -105,7 +104,7 @@ String getTimestamp() {
     return String(buffer);
 }
 
-// Send event data to AWS backend through HTTP API
+// Send event to AWS API Gateway
 void sendEvent(
     String train_id,
     String action,
@@ -122,12 +121,14 @@ void sendEvent(
     HTTPClient http;
 
     http.begin(apiUrl);
+
     http.addHeader(
         "Content-Type",
         "application/json"
     );
 
     String payload = "{";
+
     payload += "\"train_id\":\"" + train_id + "\",";
     payload += "\"action\":\"" + action + "\"";
 
@@ -188,7 +189,6 @@ void setup() {
 
 // Main control loop
 void loop() {
-
     int sensorValue = analogRead(PIEZO_PIN);
 
     int delta = abs(sensorValue - lastSensorValue);
@@ -197,7 +197,6 @@ void loop() {
 
     switch (currentState) {
 
-        // State 1: Wait for train vibration
         case WAITING_FOR_TRAIN:
 
             if (delta > SPIKE_THRESHOLD) {
@@ -230,7 +229,6 @@ void loop() {
 
             break;
 
-        // State 2: Activate warning buzzer
         case BUZZER_ACTIVE: {
 
             unsigned long elapsed =
@@ -280,7 +278,6 @@ void loop() {
             break;
         }
 
-        // State 3: Wait for train to pass
         case GATE_CLOSED: {
 
             int irState = digitalRead(IR_PIN);
@@ -297,7 +294,6 @@ void loop() {
             break;
         }
 
-        // State 4: Open gate after train clearance
         case WAITING_FOR_NO_TRAIN: {
 
             int irState = digitalRead(IR_PIN);
