@@ -1,0 +1,19 @@
+
+# Arduino / ESP32
+*.elf
+*.bin
+*.hex
+build/
+
+# Credentials
+secrets.h
+.env
+config_private.h
+
+# IDE
+.vscode/
+.idea/
+
+# System files
+.DS_Store
+Thumbs.db
